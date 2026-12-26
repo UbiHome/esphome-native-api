@@ -1,4 +1,4 @@
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use octocrab::Octocrab;
 use std::env;
 use std::fs::{self, OpenOptions};
