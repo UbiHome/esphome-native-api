@@ -40,7 +40,7 @@ pub enum Error {
     Handshake(#[from] HandshakeError),
 
     /// The API was misconfigured (for example, an encryption key that is not
-    /// valid base64).
+    /// valid base64 or not 32 bytes long).
     #[error("invalid configuration: {0}")]
     Config(String),
 

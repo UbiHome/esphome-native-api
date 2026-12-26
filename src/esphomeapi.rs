@@ -68,7 +68,7 @@ use crate::connection::Connection;
 use crate::error::{DisconnectReason, Error, FrameError, HandshakeError};
 use crate::parser::ProtoMessage;
 use crate::proto::{self, DeviceInfoResponse, HelloResponse};
-use crate::protocol::{self, Config, Event, Protocol};
+use crate::protocol::{self, Config, Event, NOISE_PSK_LENGTH, Protocol};
 
 /// Size of the buffer bytes are read into from the stream.
 const READ_BUFFER_SIZE: usize = 4096;
@@ -217,7 +217,7 @@ where
 }
 
 /// Fallible output of [`EspHomeApi`]'s builder. An `Err` means the configuration
-/// was invalid — currently, an encryption key that is not valid base64.
+/// was invalid — currently, an encryption key that is not 32 bytes of valid base64.
 pub type EspHomeApiBuildResult = Result<EspHomeApi, Error>;
 
 /// Low-level ESPHome native API client.
@@ -267,7 +267,7 @@ pub struct EspHomeApi {
     /// Decoded pre-shared key, populated from `encryption_key` at build time so
     /// that a misconfigured key fails during `build()` rather than at connect.
     #[builder(default, setter(skip))]
-    noise_psk: Option<Vec<u8>>,
+    noise_psk: Option<[u8; NOISE_PSK_LENGTH]>,
 
     #[builder(default = 1)]
     api_version_major: u32,
@@ -417,7 +417,7 @@ impl EspHomeApi {
 
         let mut config = Config::new(self.name.clone());
         config.mac = self.mac.clone();
-        config.noise_psk = self.noise_psk.clone();
+        config.noise_psk = self.noise_psk;
         config.hello_response = hello_response;
         config.device_info = device_info;
         config

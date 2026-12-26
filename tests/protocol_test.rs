@@ -816,11 +816,24 @@ fn test_config_rejects_invalid_base64_encryption_key() {
 }
 
 #[test]
+fn test_config_rejects_encryption_key_of_wrong_length() {
+    for length in [0, 3, 31, 33] {
+        let error = Config::new(TEST_DEVICE_NAME)
+            .with_encryption_key(&BASE64_STANDARD.encode(vec![7; length]))
+            .expect_err("key of wrong length should be rejected");
+        assert!(
+            matches!(error, Error::Config(_)),
+            "unexpected error for {length} bytes: {error}"
+        );
+    }
+}
+
+#[test]
 fn test_config_with_encryption_key_announces_encryption() {
     let config = Config::new(TEST_DEVICE_NAME)
         .with_encryption_key(NOISE_PSK)
         .unwrap();
-    assert_eq!(config.noise_psk.as_deref().map(<[u8]>::len), Some(32));
+    assert_eq!(config.noise_psk.map(|psk| psk.len()), Some(32));
     assert!(config.device_info.api_encryption_supported);
 }
 
@@ -1062,6 +1075,35 @@ fn test_empty_handshake_frame_is_malformed() {
         ),
         "unexpected error: {error:?}"
     );
+}
+
+#[test]
+fn test_too_short_handshake_frame_is_malformed() {
+    // A handshake request needs a 32 byte public key and a 16 byte tag after
+    // the message type byte.
+    for length in [1, 4, 33, 48] {
+        let mut protocol = encrypted_protocol(NOISE_PSK);
+        protocol.receive(&encrypted_client_hello_frame());
+        protocol.receive(&encrypted_frame(&vec![0; length]));
+
+        let (events, error) = drain(&mut protocol);
+
+        // Server hello, then the rejection: failure marker + reason, and close.
+        let mut rejection = vec![0x01];
+        rejection.extend(b"Handshake error");
+        assert!(
+            matches!(events.as_slice(), [Event::Transmit(_), Event::Transmit(bytes), Event::Close] if bytes == &encrypted_frame(&rejection)),
+            "unexpected events for {length} bytes: {events:?}"
+        );
+        assert!(
+            matches!(
+                error,
+                Some(Error::Handshake(HandshakeError::MalformedFrame))
+            ),
+            "unexpected error for {length} bytes: {error:?}"
+        );
+        assert!(protocol.is_closed());
+    }
 }
 
 #[test]

@@ -86,12 +86,12 @@ pub struct Config {
     pub name: String,
     /// MAC address announced to encrypted clients before the handshake.
     pub mac: Option<String>,
-    /// Decoded (raw, 32 byte) noise pre-shared key. `Some` requires clients to
+    /// Decoded (raw) noise pre-shared key. `Some` requires clients to
     /// connect encrypted, `None` requires them to connect in plaintext.
     ///
     /// Use [`Config::with_encryption_key`] to set it from the base64 form used
     /// in ESPHome configurations.
-    pub noise_psk: Option<Vec<u8>>,
+    pub noise_psk: Option<[u8; NOISE_PSK_LENGTH]>,
     /// Answer to a client's `HelloRequest`.
     pub hello_response: HelloResponse,
     /// Answer to a client's `DeviceInfoRequest`.
@@ -135,7 +135,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Config`] if `key` is not valid base64.
+    /// Returns [`Error::Config`] if `key` is not valid base64 or does not
+    /// decode to 32 bytes.
     pub fn with_encryption_key(mut self, key: &str) -> Result<Self, Error> {
         self.noise_psk = Some(decode_encryption_key(key)?);
         self.device_info.api_encryption_supported = true;
@@ -143,11 +144,20 @@ impl Config {
     }
 }
 
+/// Length of a decoded noise pre-shared key in bytes.
+pub(crate) const NOISE_PSK_LENGTH: usize = 32;
+
 /// Decodes a base64 encoded noise pre-shared key.
-pub(crate) fn decode_encryption_key(key: &str) -> Result<Vec<u8>, Error> {
-    BASE64_STANDARD
+pub(crate) fn decode_encryption_key(key: &str) -> Result<[u8; NOISE_PSK_LENGTH], Error> {
+    let psk = BASE64_STANDARD
         .decode(key)
-        .map_err(|e| Error::Config(format!("encryption key is not valid base64: {e}")))
+        .map_err(|e| Error::Config(format!("encryption key is not valid base64: {e}")))?;
+    psk.try_into().map_err(|psk: Vec<u8>| {
+        Error::Config(format!(
+            "encryption key has to be {NOISE_PSK_LENGTH} bytes long, but is {}",
+            psk.len()
+        ))
+    })
 }
 
 /// Something the driver of a [`Protocol`] has to act on, returned by
@@ -511,19 +521,18 @@ impl Protocol {
 
         // Ignore message type byte
         let handshake_payload = frame.get(1..).ok_or(HandshakeError::MalformedFrame)?;
-        match handshake_state.read_message_vec(handshake_payload) {
-            Ok(_) => {}
-            Err(e) => match e.kind() {
-                ErrorKind::Decryption => {
-                    // The literal string goes on the wire to the connecting
-                    // ESPHome client; the returned error is for the caller.
-                    self.queue_error_frame(true, "Handshake MAC failure");
-                    return Err(HandshakeError::MacFailure.into());
-                }
-                _ => {
-                    debug!("Failed to read message: {}", e);
-                }
-            },
+        // The handshake state must not be used after a failed read: writing the
+        // answer would panic. The literal strings go on the wire to the
+        // connecting ESPHome client; the returned error is for the caller.
+        if let Err(e) = handshake_state.read_message_vec(handshake_payload) {
+            debug!("Failed to read handshake message: {}", e);
+            let (reason, error) = match e.kind() {
+                ErrorKind::Decryption => ("Handshake MAC failure", HandshakeError::MacFailure),
+                ErrorKind::TooShort => ("Handshake error", HandshakeError::MalformedFrame),
+                _ => ("Handshake error", HandshakeError::Crypto(e.to_string())),
+            };
+            self.queue_error_frame(true, reason);
+            return Err(error.into());
         }
 
         let out = handshake_state
