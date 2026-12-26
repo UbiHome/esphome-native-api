@@ -10,11 +10,15 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use log::trace;
+use prost::{decode_length_delimiter, encode_length_delimiter};
 
 use crate::error::FrameError;
 
 /// Largest frame accepted or produced unless configured otherwise.
 pub(crate) const DEFAULT_MAX_FRAME_LENGTH: usize = 8 * 1024 * 1024;
+
+/// Longest varint length marker accepted in a plaintext frame.
+const MAX_VARINT_LENGTH: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameCodec {
@@ -42,54 +46,15 @@ impl FrameCodec {
     /// bytes the frame occupies in `src` (header included), which the caller
     /// has to discard before decoding the next frame.
     pub fn decode<'a>(&self, src: &'a [u8]) -> Result<Option<(&'a [u8], usize)>, FrameError> {
-        let Some(&preamble) = src.first() else {
-            // Not enough data to read the preamble.
+        let header = if self.encrypted {
+            decode_encrypted_header(src)?
+        } else {
+            decode_plaintext_header(src)?
+        };
+        let Some((header_length, length)) = header else {
+            // Not enough data to read the header.
             return Ok(None);
         };
-
-        let header_length: usize;
-        let length: usize;
-        if self.encrypted {
-            if preamble != 1 {
-                return Err(FrameError::Malformed(
-                    "Expected encrypted frame, but got plaintext frame.".to_string(),
-                ));
-            }
-            header_length = 3;
-            if src.len() < header_length {
-                // Not enough data to read length marker.
-                return Ok(None);
-            }
-            length = u16::from_be_bytes([src[1], src[2]]) as usize;
-        } else {
-            if preamble != 0 {
-                return Err(FrameError::Malformed(
-                    "Expected plaintext frame, but got encrypted frame.".to_string(),
-                ));
-            }
-            // Read the varint length marker (at most 4 bytes).
-            let mut cursor = 1;
-            let mut value: usize = 0;
-            loop {
-                let Some(&byte) = src.get(cursor) else {
-                    // Not enough data to read length marker.
-                    return Ok(None);
-                };
-                value |= ((byte & 0x7F) as usize) << (7 * (cursor - 1));
-                if byte & 0x80 == 0 {
-                    break;
-                }
-                cursor += 1;
-                if cursor > 4 {
-                    return Err(FrameError::Malformed(
-                        "Varint length marker is too long.".to_string(),
-                    ));
-                }
-            }
-            header_length = cursor + 1;
-            // Add one extra byte for the packet type (which is not included in the frame length).
-            length = value + 1;
-        }
         trace!("Frame length: {}", length);
 
         if length > self.max_length {
@@ -137,28 +102,67 @@ impl FrameCodec {
             dst.extend_from_slice(&length.to_be_bytes());
         } else {
             // For plaintext, the length does not include the message type byte
-            let mut length = item.len().checked_sub(1).ok_or_else(|| {
+            let length = item.len().checked_sub(1).ok_or_else(|| {
                 FrameError::Malformed("Plaintext frame is missing its message type.".to_string())
             })?;
             dst.reserve(6 + item.len());
             // Plaintext identifier
             dst.push(0);
-            // Varint length marker
-            loop {
-                let byte = (length & 0x7F) as u8;
-                length >>= 7;
-                if length == 0 {
-                    dst.push(byte);
-                    break;
-                }
-                dst.push(byte | 0x80);
-            }
+            // Varint length marker (writing to a `Vec` cannot fail)
+            encode_length_delimiter(length, dst)
+                .map_err(|e| FrameError::Malformed(e.to_string()))?;
         }
 
         dst.extend_from_slice(item);
         trace!("Sending frame: {:02X?}", dst);
         Ok(())
     }
+}
+
+/// Reads the header of an encrypted frame: `1`, then the length as big endian `u16`.
+///
+/// Returns the header length and the payload length, or `None` if the header
+/// is not complete yet.
+fn decode_encrypted_header(src: &[u8]) -> Result<Option<(usize, usize)>, FrameError> {
+    match *src {
+        [1, high, low, ..] => Ok(Some((3, u16::from_be_bytes([high, low]) as usize))),
+        [] | [1, ..] => Ok(None),
+        _ => Err(FrameError::Malformed(
+            "Expected encrypted frame, but got plaintext frame.".to_string(),
+        )),
+    }
+}
+
+/// Reads the header of a plaintext frame: `0`, then the length as varint.
+///
+/// Returns the header length and the payload length, or `None` if the header
+/// is not complete yet.
+fn decode_plaintext_header(src: &[u8]) -> Result<Option<(usize, usize)>, FrameError> {
+    let varint = match src {
+        [0, rest @ ..] => &rest[..rest.len().min(MAX_VARINT_LENGTH)],
+        [] => return Ok(None),
+        _ => {
+            return Err(FrameError::Malformed(
+                "Expected plaintext frame, but got encrypted frame.".to_string(),
+            ));
+        }
+    };
+
+    // The last byte of a varint is the first one without the continuation bit.
+    let Some(last) = varint.iter().position(|byte| byte & 0x80 == 0) else {
+        if varint.len() < MAX_VARINT_LENGTH {
+            return Ok(None);
+        }
+        return Err(FrameError::Malformed(
+            "Varint length marker is too long.".to_string(),
+        ));
+    };
+    let varint = &varint[..=last];
+    let length =
+        decode_length_delimiter(varint).map_err(|e| FrameError::Malformed(e.to_string()))?;
+
+    // The message type byte is part of the payload, but not counted in the length.
+    Ok(Some((1 + varint.len(), length + 1)))
 }
 
 #[cfg(test)]
