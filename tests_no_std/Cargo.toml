@@ -1,0 +1,11 @@
+[package]
+name = "no-std-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Builds the protocol core like a firmware would, to keep it `no_std` compatible."
+
+[dependencies]
+esphome-native-api = { path = "..", default-features = false, features = ["protocol"] }
+# The noise handshake needs random numbers, which a firmware has to provide.
+getrandom = { version = "0.2", features = ["custom"] }
