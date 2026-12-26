@@ -1063,6 +1063,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "defc4c55412d89136f966bbb339008b474350e5e6e78d2714439c386b3137a03"
 
 [[package]]
+name = "no-std-check"
+version = "0.0.0"
+dependencies = [
+ "esphome-native-api",
+ "getrandom 0.2.16",
+]
+
+[[package]]
 name = "noise-protocol"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
